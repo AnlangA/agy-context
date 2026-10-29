@@ -1,0 +1,8 @@
+/target/
+/.agy-context/
+*.exe
+*.bak
+*.tmp
+*.log
+*.zip
+.DS_Store
