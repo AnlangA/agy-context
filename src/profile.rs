@@ -53,3 +53,7 @@ pub fn get(product: Product) -> &'static Profile {
         Product::App => &APP,
     }
 }
+
+pub fn find_by_id(id: &str) -> Option<&'static Profile> {
+    [&CLI, &APP].into_iter().find(|p| p.id == id)
+}

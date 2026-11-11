@@ -1,6 +1,7 @@
 use agy_context::{
     ContextSize, PatchResult, app, cli_patch,
     discovery::{self, Installation},
+    pclntab,
     profile::{self, Product},
     sha256, transaction,
 };
@@ -14,8 +15,8 @@ use std::{io, path::PathBuf, process::ExitCode};
     name = "agy-context",
     version,
     about = "Inspect, patch, and restore Antigravity context controls",
-    long_about = "A verified, offline patch manager for supported Antigravity CLI and desktop builds. Start with doctor, preview with plan, and use patch to apply changes. Unknown builds are never patched.",
-    after_help = "Examples:\n  agy-context doctor\n  agy-context plan --target app --context 750K,1.5M\n  agy-context patch --target all\n  agy-context restore --target all\n\nCustom context menu entries currently apply to the desktop App only."
+    long_about = "A verified, offline patch manager for supported Antigravity CLI, IDE, and desktop builds. Start with doctor, preview with plan, and use patch to apply changes. Unknown builds are never patched.",
+    after_help = "Examples:\n  agy-context doctor\n  agy-context plan --context-limit 734K\n  agy-context patch --method pclntab --context-limit 734K\n  agy-context plan --target app --context 750K,1.5M\n  agy-context patch --target all\n  agy-context restore --target all\n\nUse --context-limit for universal Go pclntab compaction thresholds; --context menu entries apply only to the legacy 2.28.0 App profile."
 )]
 struct Cli {
     /// Emit machine-readable JSON, including errors.
@@ -33,10 +34,18 @@ enum Target {
     App,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum Method {
+    #[default]
+    Auto,
+    Pclntab,
+    Profile,
+}
+
 #[derive(Args, Debug)]
 struct Selection {
     /// Products to inspect or change; missing products are skipped with all.
-    #[arg(long,value_enum,default_value_t=Target::All)]
+    #[arg(long, value_enum, default_value_t = Target::All)]
     target: Target,
     /// Explicit CLI executable or installation directory.
     #[arg(long, value_name = "PATH")]
@@ -50,7 +59,13 @@ struct Selection {
 struct PatchArgs {
     #[command(flatten)]
     selection: Selection,
-    /// Add custom App context menu options; decimal K/M, e.g. 750K,1.5M.
+    /// Patch engine selection: auto-detect, Go pclntab analysis, or static hash profile.
+    #[arg(long, value_enum, default_value_t = Method::Auto)]
+    method: Method,
+    /// Backend compaction threshold for pclntab targets (256001..=1048576, default 512K).
+    #[arg(long, value_name = "TOKENS")]
+    context_limit: Option<ContextSize>,
+    /// Add custom legacy 2.28.0 App context menu options; decimal K/M, e.g. 750K,1.5M.
     /// Does not choose a model or override the model/server's capacity.
     #[arg(long, value_name = "TOKENS", value_delimiter = ',')]
     context: Vec<ContextSize>,
@@ -92,10 +107,12 @@ struct PlanSummary {
     path: PathBuf,
     profile: &'static str,
     current_sha256: String,
-    original_sha256: &'static str,
+    original_sha256: String,
     planned_sha256: String,
     bytes: usize,
     target_changes: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_limit: Option<u32>,
     custom_context_tokens: Vec<u32>,
     changes: Vec<String>,
 }
@@ -153,8 +170,20 @@ fn inspect(selection: &Selection, required: bool) -> Result<Inspection> {
 fn prepare(args: &PatchArgs) -> Result<Vec<Prepared>> {
     ensure!(
         !matches!(args.selection.target, Target::Cli) || args.context.is_empty(),
-        "custom contexts currently require --target app or all; CLI accepts only its verified 256K/512K/900K presets"
+        "custom contexts currently require --target app or all; use --context-limit <TOKENS> to set the backend compaction threshold for CLI/IDE/App"
     );
+    ensure!(
+        !matches!(args.method, Method::Pclntab) || args.context.is_empty(),
+        "--context menu options apply only to legacy static App profiles; use --context-limit <TOKENS> with --method pclntab"
+    );
+    ensure!(
+        !matches!(args.method, Method::Profile) || args.context_limit.is_none(),
+        "--context-limit requires --method pclntab or auto"
+    );
+    let requested_limit = match args.context_limit {
+        Some(c) => Some(pclntab::validate_context_limit(c.tokens)?),
+        None => None,
+    };
     let mut contexts = args.context.clone();
     contexts.sort();
     contexts.dedup();
@@ -175,26 +204,96 @@ fn prepare(args: &PatchArgs) -> Result<Vec<Prepared>> {
     let mut prepared = vec![];
     for installation in inspection.installations {
         let original = discovery::original(&installation)?;
-        let profile = profile::get(installation.product);
-        let patch = match installation.product {
-            Product::Cli => cli_patch::patch(&original, &[])?,
-            Product::App => app::patch(&original, &contexts)?,
+        let orig_hash = sha256(&original);
+        let static_profile = profile::get(installation.product);
+        let custom_tokens: Vec<u32> = if installation.product == Product::App {
+            contexts.iter().map(|v| v.tokens).collect()
+        } else {
+            vec![]
+        };
+        let (profile_id, context_limit, effective_custom_tokens, patch) = match args.method {
+            Method::Pclntab => {
+                let limit = requested_limit.unwrap_or(pclntab::DEFAULT_CONTEXT_LIMIT);
+                let analysis = pclntab::analyze(&original, Some(limit))?;
+                let patch = pclntab::patch(&original, limit)?;
+                (analysis.profile_id, Some(limit), vec![], patch)
+            }
+            Method::Profile => {
+                ensure!(
+                    orig_hash == static_profile.original_sha256
+                        && original.len() == static_profile.size,
+                    "{} does not match static profile {}",
+                    installation.path.display(),
+                    static_profile.id
+                );
+                let patch = match installation.product {
+                    Product::Cli => cli_patch::patch(&original, &[])?,
+                    Product::App => app::patch(&original, &contexts)?,
+                };
+                (static_profile.id, None, custom_tokens, patch)
+            }
+            Method::Auto => {
+                if installation.product == Product::App
+                    && !contexts.is_empty()
+                    && orig_hash == profile::APP.original_sha256
+                    && original.len() == profile::APP.size
+                {
+                    ensure!(
+                        requested_limit.is_none(),
+                        "cannot combine --context-limit with legacy static profile --context options"
+                    );
+                    let patch = app::patch(&original, &contexts)?;
+                    (static_profile.id, None, custom_tokens, patch)
+                } else if pclntab::analyze(
+                    &original,
+                    Some(requested_limit.unwrap_or(pclntab::DEFAULT_CONTEXT_LIMIT)),
+                )
+                .is_ok_and(|a| {
+                    a.status == pclntab::BinaryStatus::Unpatched && a.host_entry_recognised
+                }) {
+                    ensure!(
+                        installation.product != Product::App || contexts.is_empty(),
+                        "--context menu options require the legacy 2.28.0 App profile; use --context-limit <TOKENS> for pclntab targets"
+                    );
+                    let limit = requested_limit.unwrap_or(pclntab::DEFAULT_CONTEXT_LIMIT);
+                    let analysis = pclntab::analyze(&original, Some(limit))?;
+                    let patch = pclntab::patch(&original, limit)?;
+                    (analysis.profile_id, Some(limit), vec![], patch)
+                } else if orig_hash == static_profile.original_sha256
+                    && original.len() == static_profile.size
+                {
+                    ensure!(
+                        requested_limit.is_none(),
+                        "--context-limit is only supported for pclntab-compatible builds"
+                    );
+                    let patch = match installation.product {
+                        Product::Cli => cli_patch::patch(&original, &[])?,
+                        Product::App => app::patch(&original, &contexts)?,
+                    };
+                    (static_profile.id, None, custom_tokens, patch)
+                } else {
+                    let limit = requested_limit.unwrap_or(pclntab::DEFAULT_CONTEXT_LIMIT);
+                    let _ = pclntab::patch(&original, limit)?;
+                    bail!(
+                        "binary at {} is neither a compatible pclntab build nor static profile {}",
+                        installation.path.display(),
+                        static_profile.id
+                    );
+                }
+            }
         };
         let planned_hash = sha256(&patch.bytes);
         let summary = PlanSummary {
             product: installation.product,
             path: installation.path.clone(),
-            profile: profile.id,
+            profile: profile_id,
             current_sha256: installation.sha256.clone(),
-            original_sha256: profile.original_sha256,
-            target_changes: planned_hash != installation.sha256,
-            planned_sha256: planned_hash,
+            original_sha256: orig_hash,
+            planned_sha256: planned_hash.clone(),
             bytes: patch.bytes.len(),
-            custom_context_tokens: if installation.product == Product::App {
-                contexts.iter().map(|v| v.tokens).collect()
-            } else {
-                vec![]
-            },
+            target_changes: planned_hash != installation.sha256,
+            context_limit,
+            custom_context_tokens: effective_custom_tokens,
             changes: patch.changes.clone(),
         };
         prepared.push(Prepared {
@@ -216,12 +315,15 @@ fn print_inspection(value: &Inspection, json: bool) -> Result<()> {
         println!(
             "{} {}  [{}]\n  {}\n  SHA256 {}\n  {}",
             i.product,
-            i.version.unwrap_or("unknown version"),
+            i.version.as_deref().unwrap_or("unknown version"),
             i.state,
             i.path.display(),
             i.sha256,
             i.detail
         );
+        if let Some(limit) = i.context_limit {
+            println!("  Context limit: {limit} tokens");
+        }
         if let Some(backup) = &i.original_backup {
             println!("  Pristine backup: {}", backup.display());
         }
@@ -244,12 +346,18 @@ fn print_plans(plans: &[Prepared], json: bool) -> Result<()> {
     for plan in plans {
         let p = &plan.summary;
         println!(
-            "{}: {}\n  Profile: {}\n  Current: {}\n  Planned: {}\n  {}",
+            "{}: {}\n  Profile: {}\n  Current: {}\n  Planned: {}",
             p.product,
             p.path.display(),
             p.profile,
             p.current_sha256,
             p.planned_sha256,
+        );
+        if let Some(limit) = p.context_limit {
+            println!("  Context limit: {limit} tokens");
+        }
+        println!(
+            "  {}",
             if p.target_changes {
                 "Binary replacement required"
             } else {
@@ -281,8 +389,22 @@ fn patch(args: PatchArgs, json: bool, plan_only: bool) -> Result<()> {
     let mut receipts = vec![];
     for p in prepared {
         let tokens = &p.summary.custom_context_tokens;
-        let receipt=transaction::apply(&p.installation.path,&p.original,&p.patch.bytes,&p.installation.sha256,p.summary.profile,tokens,&p.patch.changes)
-            .with_context(||format!("patch failed for {}; completed earlier targets remain recorded and can be restored",p.installation.path.display()))?;
+        let receipt = transaction::apply_with_limit(
+            &p.installation.path,
+            &p.original,
+            &p.patch.bytes,
+            &p.installation.sha256,
+            p.summary.profile,
+            tokens,
+            p.summary.context_limit,
+            &p.patch.changes,
+        )
+        .with_context(|| {
+            format!(
+                "patch failed for {}; completed earlier targets remain recorded and can be restored",
+                p.installation.path.display()
+            )
+        })?;
         if !json {
             println!(
                 "{}: {}\n  Backup: {}\n  Receipt: {}",
@@ -291,6 +413,9 @@ fn patch(args: PatchArgs, json: bool, plan_only: bool) -> Result<()> {
                 receipt.backup.display(),
                 transaction::receipt_path(&p.installation.path).display()
             );
+            if let Some(limit) = receipt.context_limit {
+                println!("  Context limit: {limit} tokens");
+            }
         }
         receipts.push(receipt);
     }
@@ -298,7 +423,7 @@ fn patch(args: PatchArgs, json: bool, plan_only: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&receipts)?)
     } else {
         println!(
-            "Finished. Reopen the App to use its context menu. Model/server limits still apply."
+            "Finished. Restart Antigravity processes to pick up changes. Model/server limits still apply."
         );
     }
     Ok(())
@@ -337,7 +462,8 @@ fn restore(selection: Selection, json: bool) -> Result<()> {
             );
             continue;
         }
-        let profile = profile::get(i.product);
+        let original = discovery::original(&i)?;
+        let expected_original_hash = sha256(&original);
         // Import a verified earlier patch into the same managed backup/receipt
         // scheme before restoring it. No executable is changed during import.
         if transaction::load_receipt(&i.path)?.is_none() {
@@ -346,23 +472,24 @@ fn restore(selection: Selection, json: bool) -> Result<()> {
                 "cannot restore unknown or unrecorded modified bytes: {}",
                 i.path.display()
             );
-            let original = discovery::original(&i)?;
             let current = std::fs::read(&i.path)?;
             ensure!(
-                sha256(&current) == profile.legacy_sha256,
+                sha256(&current) == i.sha256,
                 "legacy target changed during restore preparation"
             );
-            transaction::apply(
+            let profile_id = i.profile.context("missing profile for legacy adoption")?;
+            transaction::apply_with_limit(
                 &i.path,
                 &original,
                 &current,
                 &i.sha256,
-                profile.id,
+                profile_id,
                 &[],
+                i.context_limit,
                 &["Adopt verified legacy patch for restoration".into()],
             )?;
         }
-        let receipt = transaction::restore(&i.path, profile.original_sha256)?;
+        let receipt = transaction::restore(&i.path, &expected_original_hash)?;
         if !json {
             println!("{}: restored {}", i.product, i.path.display());
         }
@@ -375,10 +502,36 @@ fn restore(selection: Selection, json: bool) -> Result<()> {
 }
 
 fn profiles(json: bool) -> Result<()> {
-    let values:Vec<_>=[&profile::CLI,&profile::APP].iter().map(|p|serde_json::json!({"id":p.id,"product":p.product,"version":p.version,"platform":"windows-x64","original_sha256":p.original_sha256,"size":p.size})).collect();
+    let mut values: Vec<serde_json::Value> = pclntab::supported_profiles()
+        .iter()
+        .map(|&(id, platform, description)| {
+            serde_json::json!({
+                "id": id,
+                "method": "pclntab",
+                "platform": platform,
+                "description": description,
+            })
+        })
+        .collect();
+    for p in [&profile::CLI, &profile::APP] {
+        values.push(serde_json::json!({
+            "id": p.id,
+            "method": "profile",
+            "product": p.product,
+            "version": p.version,
+            "platform": "windows-x64",
+            "original_sha256": p.original_sha256,
+            "size": p.size,
+        }));
+    }
     if json {
-        println!("{}", serde_json::to_string_pretty(&values)?)
+        println!("{}", serde_json::to_string_pretty(&values)?);
     } else {
+        println!("Universal Go pclntab profiles (--method pclntab / auto):");
+        for &(id, platform, description) in pclntab::supported_profiles() {
+            println!("{id}\n  {platform}\n  {description}");
+        }
+        println!("\nPinned static hash profiles (--method profile / auto):");
         for p in [&profile::CLI, &profile::APP] {
             println!(
                 "{}\n  {} {} / Windows AMD64\n  SHA256 {}",
@@ -386,7 +539,7 @@ fn profiles(json: bool) -> Result<()> {
             );
         }
         println!(
-            "Unknown hashes and other architectures are refused. No --force override is provided."
+            "\nUnknown hashes and unverified Go layouts are refused. No --force override is provided."
         );
     }
     Ok(())

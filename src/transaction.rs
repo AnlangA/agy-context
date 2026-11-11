@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,8 @@ pub struct Receipt {
     pub original_sha256: String,
     pub patched_sha256: String,
     pub contexts: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u32>,
     /// Unix seconds, encoded as a string for JSON consumers without u64 support.
     pub installed_at: String,
     pub changes: Vec<String>,
@@ -120,6 +123,10 @@ fn validate_receipt(target: &Path, receipt: &Receipt) -> Result<()> {
         "Receipt contains an invalid previous SHA256"
     );
     ensure!(
+        receipt.context_limit.is_none_or(|limit| limit > 0),
+        "Receipt contains an invalid context_limit"
+    );
+    ensure!(
         receipt.backup == backup_path(target, &receipt.original_sha256),
         "Receipt backup must be the hash-named backup beside this executable"
     );
@@ -202,16 +209,37 @@ fn staged_file(
     Ok(file)
 }
 
+#[cfg(windows)]
+fn persist_file(mut file: NamedTempFile, dest: &Path) -> std::io::Result<()> {
+    for _ in 0..2 {
+        match file.persist(dest) {
+            Ok(_) => return Ok(()),
+            Err(tempfile::PersistError {
+                error,
+                file: returned,
+            }) if error.raw_os_error() == Some(6) => {
+                file = returned;
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
+    file.persist(dest).map(|_| ()).map_err(|error| error.error)
+}
+
+#[cfg(not(windows))]
+fn persist_file(file: NamedTempFile, dest: &Path) -> std::io::Result<()> {
+    file.persist(dest).map(|_| ()).map_err(|error| error.error)
+}
+
 fn replace(target: &Path, bytes: &[u8], permissions: Permissions) -> Result<()> {
     let file = staged_file(&state_dir(target), bytes, Some(permissions))?;
-    file.persist(target)
-        .map_err(|error| error.error)
-        .with_context(|| {
-            format!(
-                "Replace {} (close Antigravity first if it is locked)",
-                target.display()
-            )
-        })?;
+    persist_file(file, target).with_context(|| {
+        format!(
+            "Replace {} (close Antigravity first if it is locked)",
+            target.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -226,10 +254,141 @@ fn write_receipt(target: &Path, receipt: &Receipt) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(receipt)?;
     bytes.push(b'\n');
     let file = staged_file(&state_dir(target), &bytes, None)?;
-    file.persist(&path)
-        .map_err(|error| error.error)
-        .context("Commit installation receipt")?;
+    persist_file(file, &path).context("Commit installation receipt")?;
     Ok(())
+}
+
+fn agy_sidecar_path(target: &Path) -> PathBuf {
+    target
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("agy.version.json")
+}
+
+fn load_agy_sidecar_map(
+    target: &Path,
+) -> Result<Option<(PathBuf, serde_json::Map<String, serde_json::Value>)>> {
+    let sidecar = agy_sidecar_path(target);
+    assert_not_symlink(&sidecar)?;
+    let metadata = match fs::metadata(&sidecar) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Inspect {}", sidecar.display()));
+        }
+    };
+    ensure!(
+        metadata.is_file(),
+        "Sidecar is not a regular file: {}",
+        sidecar.display()
+    );
+    let bytes =
+        fs::read(&sidecar).with_context(|| format!("Read sidecar {}", sidecar.display()))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Parse sidecar {}", sidecar.display()))?;
+    let serde_json::Value::Object(map) = value else {
+        bail!("Sidecar {} must contain a JSON object", sidecar.display());
+    };
+    Ok(Some((sidecar, map)))
+}
+
+fn preflight_agy_sidecar(target: &Path) -> Result<()> {
+    let _ = load_agy_sidecar_map(target)?;
+    Ok(())
+}
+
+fn sync_agy_sidecar(target: &Path) -> Result<Option<PathBuf>> {
+    let Some((sidecar, mut map)) = load_agy_sidecar_map(target)? else {
+        return Ok(None);
+    };
+    let meta = fs::metadata(target)
+        .with_context(|| format!("Inspect {} for sidecar sync", target.display()))?;
+    let size = meta.len();
+    let mtime_ms = meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as f64 / 1_000_000.0;
+    map.insert("size".to_owned(), serde_json::json!(size));
+    map.insert("mtimeMs".to_owned(), serde_json::json!(mtime_ms));
+    map.insert("ino".to_owned(), serde_json::json!(0));
+    let mut bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(map))?;
+    bytes.push(b'\n');
+    let file = staged_file(&state_dir(target), &bytes, None)?;
+    assert_not_symlink(&sidecar)?;
+    persist_file(file, &sidecar)
+        .with_context(|| format!("Update sidecar metadata {}", sidecar.display()))?;
+    Ok(Some(sidecar))
+}
+
+fn is_macho(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+}
+
+#[cfg(target_os = "macos")]
+fn sign_macho(target: &Path, candidate: &[u8], permissions: Permissions) -> Result<Vec<u8>> {
+    use std::process::Command;
+
+    let temp_path = staged_file(&state_dir(target), candidate, Some(permissions))?.into_temp_path();
+    let path: &Path = &temp_path;
+    let sign_output = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(path)
+        .output()
+        .context("Execute /usr/bin/codesign for ad-hoc Mach-O signing")?;
+    if !sign_output.status.success() {
+        let stderr = String::from_utf8_lossy(&sign_output.stderr);
+        bail!(
+            "/usr/bin/codesign --force --sign - failed ({}): {}",
+            sign_output.status,
+            stderr.trim()
+        );
+    }
+    let verify_output = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(path)
+        .output()
+        .context("Execute /usr/bin/codesign --verify --strict")?;
+    if !verify_output.status.success() {
+        let stderr = String::from_utf8_lossy(&verify_output.stderr);
+        bail!(
+            "/usr/bin/codesign --verify --strict failed ({}): {}",
+            verify_output.status,
+            stderr.trim()
+        );
+    }
+    let signed = fs::read(path).context("Read ad-hoc signed Mach-O binary")?;
+    ensure!(
+        is_macho(&signed),
+        "Signed Mach-O verification failed: unexpected magic"
+    );
+    Ok(signed)
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_candidate<'a>(
+    target: &Path,
+    candidate: &'a [u8],
+    permissions: &Permissions,
+    change_target: bool,
+) -> Result<Cow<'a, [u8]>> {
+    if change_target && is_macho(candidate) {
+        let signed = sign_macho(target, candidate, permissions.clone())?;
+        Ok(Cow::Owned(signed))
+    } else {
+        Ok(Cow::Borrowed(candidate))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prepare_candidate<'a>(
+    _target: &Path,
+    candidate: &'a [u8],
+    _permissions: &Permissions,
+    change_target: bool,
+) -> Result<Cow<'a, [u8]>> {
+    if change_target && is_macho(candidate) {
+        bail!(
+            "Mach-O binary patching on disk requires macOS codesign; use plan or --dry-run on this OS"
+        );
+    }
+    Ok(Cow::Borrowed(candidate))
 }
 
 fn preserve_original(target: &Path, original: &[u8], original_hash: &str) -> Result<PathBuf> {
@@ -282,12 +441,49 @@ pub fn apply(
     contexts: &[u32],
     changes: &[String],
 ) -> Result<Receipt> {
+    apply_with_limit(
+        target,
+        original,
+        candidate,
+        expected_current_sha256,
+        profile,
+        contexts,
+        None,
+        changes,
+    )
+}
+
+/// Apply a planned file replacement with an optional CLI context limit recorded
+/// in the installation receipt.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_with_limit(
+    target: &Path,
+    original: &[u8],
+    candidate: &[u8],
+    expected_current_sha256: &str,
+    profile: &str,
+    contexts: &[u32],
+    context_limit: Option<u32>,
+    changes: &[String],
+) -> Result<Receipt> {
     ensure!(
         valid_hash(expected_current_sha256),
         "Expected current SHA256 is invalid"
     );
+    ensure!(
+        context_limit.is_none_or(|limit| limit > 0),
+        "Context limit must be greater than zero"
+    );
     let target = canonical_target(target)?;
+    preflight_agy_sidecar(&target)?;
+    #[cfg(not(target_os = "macos"))]
+    if is_macho(candidate) && digest(&fs::read(&target)?) != digest(candidate) {
+        bail!(
+            "Mach-O binary patching on disk requires macOS codesign; use plan or --dry-run on this OS"
+        );
+    }
     let _lock = StateLock::acquire(&target)?;
+    preflight_agy_sidecar(&target)?;
     let current = fs::read(&target)?;
     let current_hash = digest(&current);
     ensure!(
@@ -298,16 +494,23 @@ pub fn apply(
     let original_hash = digest(original);
     if let Some(previous) = &previous_receipt {
         ensure!(
-            previous.original_sha256 == original_hash,
+            current_hash == original_hash || previous.original_sha256 == original_hash,
             "Existing receipt belongs to another original build"
         );
     }
-    let candidate_hash = digest(candidate);
-    let change_target = current_hash != candidate_hash;
-    if change_target {
+    let raw_candidate_hash = digest(candidate);
+    if current_hash != raw_candidate_hash {
         ensure_not_running(&target)?;
     }
     let permissions = fs::metadata(&target)?.permissions();
+    let effective_candidate = prepare_candidate(
+        &target,
+        candidate,
+        &permissions,
+        current_hash != raw_candidate_hash,
+    )?;
+    let candidate_hash = digest(&effective_candidate);
+    let change_target = current_hash != candidate_hash;
     let backup = preserve_original(&target, original, &original_hash)?;
     let mut receipt = Receipt {
         schema: SCHEMA,
@@ -317,6 +520,7 @@ pub fn apply(
         original_sha256: original_hash,
         patched_sha256: candidate_hash.clone(),
         contexts: contexts.to_vec(),
+        context_limit,
         installed_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)?
             .as_secs()
@@ -334,7 +538,7 @@ pub fn apply(
         );
         if change_target {
             ensure_not_running(&target)?;
-            replace(&target, candidate, permissions.clone())?;
+            replace(&target, &effective_candidate, permissions.clone())?;
             replaced = true;
         }
         ensure!(
@@ -344,6 +548,7 @@ pub fn apply(
         receipt.status = "installed".to_owned();
         receipt.previous_sha256 = None;
         write_receipt(&target, &receipt)?;
+        let _ = sync_agy_sidecar(&target)?;
         Ok(())
     })();
     if let Err(error) = outcome {
@@ -379,7 +584,9 @@ pub fn restore(target: &Path, expected_original_hash: &str) -> Result<Receipt> {
         "Expected original SHA256 is invalid"
     );
     let target = canonical_target(target)?;
+    preflight_agy_sidecar(&target)?;
     let _lock = StateLock::acquire(&target)?;
+    preflight_agy_sidecar(&target)?;
     let previous =
         load_receipt(&target)?.context("No managed receipt exists for this executable")?;
     ensure!(
@@ -399,6 +606,7 @@ pub fn restore(target: &Path, expected_original_hash: &str) -> Result<Receipt> {
         receipt.status = "restored".to_owned();
         receipt.previous_sha256 = None;
         write_receipt(&target, &receipt)?;
+        let _ = sync_agy_sidecar(&target)?;
         return Ok(receipt);
     }
     ensure!(
@@ -415,9 +623,7 @@ pub fn restore(target: &Path, expected_original_hash: &str) -> Result<Receipt> {
         "Executable changed while preparing restoration"
     );
     ensure_not_running(&target)?;
-    replacement
-        .persist(&target)
-        .map_err(|error| error.error)
+    persist_file(replacement, &target)
         .context("Restore executable (close Antigravity first if it is locked)")?;
     let outcome: Result<()> = (|| {
         ensure!(
@@ -427,6 +633,7 @@ pub fn restore(target: &Path, expected_original_hash: &str) -> Result<Receipt> {
         receipt.status = "restored".to_owned();
         receipt.previous_sha256 = None;
         write_receipt(&target, &receipt)?;
+        let _ = sync_agy_sidecar(&target)?;
         Ok(())
     })();
     if let Err(error) = outcome {
@@ -525,23 +732,73 @@ fn running_guard(target: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn running_guard(target: &Path) -> Result<()> {
+    let Some(target_name) = target.file_name() else {
+        return Ok(());
+    };
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,comm="])
+        .output()
+        .context("Enumerate running processes via /bin/ps")?;
+    ensure!(
+        output.status.success(),
+        "/bin/ps failed with status {}",
+        output.status
+    );
+    let my_pid = std::process::id();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        let Some((pid_str, comm_rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        let comm = comm_rest.trim();
+        if comm.is_empty() {
+            continue;
+        }
+        let comm_path = Path::new(comm);
+        let is_match = if comm_path.is_absolute() {
+            let resolved = fs::canonicalize(comm_path).unwrap_or_else(|_| comm_path.to_path_buf());
+            resolved.as_path() == target
+        } else {
+            comm_path.file_name() == Some(target_name)
+        };
+        if is_match {
+            bail!(
+                "{} appears to be running (PID {}); close it before patching or restoring",
+                target.display(),
+                pid
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn running_guard(target: &Path) -> Result<()> {
     if let Ok(processes) = fs::read_dir("/proc") {
         for process in processes.flatten() {
-            if process
+            let is_pid = process
                 .file_name()
                 .to_string_lossy()
                 .bytes()
-                .all(|byte| byte.is_ascii_digit())
-            {
-                if let Ok(executable) = fs::read_link(process.path().join("exe")) {
-                    ensure!(
-                        executable != target,
-                        "{} is running; close it before changing the executable",
-                        target.display()
-                    );
-                }
+                .all(|byte| byte.is_ascii_digit());
+            if !is_pid {
+                continue;
+            }
+            if let Ok(executable) = fs::read_link(process.path().join("exe")) {
+                ensure!(
+                    executable != target,
+                    "{} is running; close it before changing the executable",
+                    target.display()
+                );
             }
         }
     }
@@ -858,5 +1115,199 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(target).unwrap(), b"original fixture");
+    }
+
+    #[test]
+    fn agy_sidecar_is_updated_on_apply_and_restore() {
+        let (directory, target) = fixture();
+        let sidecar = directory.path().join("agy.version.json");
+        fs::write(
+            &sidecar,
+            br#"{"version":"1.5.3","size":1,"mtimeMs":1.0,"ino":999}"#,
+        )
+        .unwrap();
+
+        let receipt = apply_with_limit(
+            &target,
+            b"original fixture",
+            b"patched fixture!",
+            &digest(b"original fixture"),
+            "test-profile",
+            &[],
+            Some(512_000),
+            &["set cli context limit".into()],
+        )
+        .unwrap();
+        assert_eq!(receipt.context_limit, Some(512_000));
+        assert_eq!(
+            load_receipt(&target).unwrap().unwrap().context_limit,
+            Some(512_000)
+        );
+
+        let updated: serde_json::Value =
+            serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(
+            updated["size"].as_u64(),
+            Some(b"patched fixture!".len() as u64)
+        );
+        assert_eq!(updated["ino"].as_u64(), Some(0));
+        assert_eq!(updated["version"].as_str(), Some("1.5.3"));
+        assert!(updated["mtimeMs"].as_f64().unwrap() > 1.0);
+
+        let restored = restore(&target, &digest(b"original fixture")).unwrap();
+        assert_eq!(restored.status, "restored");
+        assert_eq!(restored.context_limit, Some(512_000));
+
+        let restored_sidecar: serde_json::Value =
+            serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(
+            restored_sidecar["size"].as_u64(),
+            Some(b"original fixture".len() as u64)
+        );
+        assert_eq!(restored_sidecar["ino"].as_u64(), Some(0));
+        assert_eq!(restored_sidecar["version"].as_str(), Some("1.5.3"));
+    }
+
+    #[test]
+    fn malformed_agy_sidecar_aborts_before_modifying_target() {
+        let (directory, target) = fixture();
+        let sidecar = directory.path().join("agy.version.json");
+        fs::write(&sidecar, b"{invalid sidecar json").unwrap();
+
+        let result = apply(
+            &target,
+            b"original fixture",
+            b"patched fixture!",
+            &digest(b"original fixture"),
+            "test-profile",
+            &[],
+            &[],
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"original fixture");
+        assert!(load_receipt(&target).unwrap().is_none());
+        assert_eq!(fs::read(&sidecar).unwrap(), b"{invalid sidecar json");
+    }
+
+    #[test]
+    fn upgraded_pristine_target_updates_receipt_while_keeping_prior_backup() {
+        let (_directory, target) = fixture();
+        let v1_receipt = install(&target);
+
+        let mismatch_err = apply(
+            &target,
+            b"v2 pristine",
+            b"v2 patched!",
+            &digest(b"patched fixture!"),
+            "test-profile-v2",
+            &[],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            mismatch_err
+                .to_string()
+                .contains("Existing receipt belongs to another original build")
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"patched fixture!");
+
+        fs::write(&target, b"v2 pristine").unwrap();
+        let v2_receipt = apply(
+            &target,
+            b"v2 pristine",
+            b"v2 patched!",
+            &digest(b"v2 pristine"),
+            "test-profile-v2",
+            &[900_000],
+            &["upgrade to v2".into()],
+        )
+        .unwrap();
+
+        assert_eq!(v2_receipt.original_sha256, digest(b"v2 pristine"));
+        assert_eq!(v2_receipt.patched_sha256, digest(b"v2 patched!"));
+        assert_eq!(
+            load_receipt(&target).unwrap().unwrap().original_sha256,
+            digest(b"v2 pristine")
+        );
+        assert_ne!(v1_receipt.backup, v2_receipt.backup);
+        assert_eq!(fs::read(&v1_receipt.backup).unwrap(), b"original fixture");
+        assert_eq!(fs::read(&v2_receipt.backup).unwrap(), b"v2 pristine");
+        assert_eq!(fs::read(&target).unwrap(), b"v2 patched!");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_refuses_macho_disk_write_without_side_effects() {
+        let (_directory, target) = fixture();
+        let canonical = fs::canonicalize(&target).unwrap();
+        let macho = [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
+
+        let error = apply(
+            &target,
+            b"original fixture",
+            &macho,
+            &digest(b"original fixture"),
+            "macos-arm64",
+            &[],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Mach-O binary patching on disk requires macOS codesign")
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"original fixture");
+        assert!(load_receipt(&target).unwrap().is_none());
+        assert!(!state_dir(&canonical).exists());
+    }
+
+    #[test]
+    fn zero_context_limit_is_rejected() {
+        let (_directory, target) = fixture();
+        assert!(
+            apply_with_limit(
+                &target,
+                b"original fixture",
+                b"patched fixture!",
+                &digest(b"original fixture"),
+                "test-profile",
+                &[],
+                Some(0),
+                &[],
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"original fixture");
+        assert!(load_receipt(&target).unwrap().is_none());
+
+        let mut receipt = install(&target);
+        receipt.context_limit = Some(0);
+        fs::write(receipt_path(&target), serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(load_receipt(&target).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symbolic_link_sidecar() {
+        let (directory, target) = fixture();
+        let real = directory.path().join("real.json");
+        fs::write(&real, br#"{"version":"1.5.3"}"#).unwrap();
+        let sidecar = directory.path().join("agy.version.json");
+        std::os::unix::fs::symlink(&real, &sidecar).unwrap();
+        assert!(
+            apply(
+                &target,
+                b"original fixture",
+                b"patched fixture!",
+                &digest(b"original fixture"),
+                "test-profile",
+                &[],
+                &[],
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"original fixture");
+        assert!(load_receipt(&target).unwrap().is_none());
     }
 }

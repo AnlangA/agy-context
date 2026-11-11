@@ -4,6 +4,7 @@ pub mod app;
 pub mod cli_patch;
 pub mod context;
 pub mod discovery;
+pub mod pclntab;
 pub mod profile;
 pub mod transaction;
 
