@@ -11,6 +11,10 @@ Every write is tied to verified binary invariants, a SHA-256-verified pristine b
 
 **This changes local client behavior. It cannot increase a model's actual capacity or make a server accept an unsupported context size.** Under `pclntab`, `ClampCheckpointConfigForModelInfo` continues to clamp `MaxTokenLimit` to each model's advertised ceiling, and server-side limits still apply.
 
+![Live Context Usage showing 277.7k / 1.0M tokens beyond the default 256k compaction ceiling](assets/context-usage-1m.jpg)
+
+*Live session verification (`--context-limit 1048576`): active context reaches `277.7k / 1.0M` tokens (`26.5%` used, `770.9k` free), cleanly surpassing the stock `256,000`-token (`256k`) compaction ceiling without premature compaction.*
+
 ## Quick start
 
 Prebuilt Windows x64 binaries (`agy-context.exe` and `SHA256SUMS`) are published on [GitHub Releases](https://github.com/AnlangA/agy-context/releases/latest). Put the binary in a directory on `PATH`, or run `.\agy-context.exe` from its download directory. Releases are built and published manually; there is no CI/CD pipeline.
