@@ -63,7 +63,7 @@ Select a patching strategy with `--method <auto|pclntab|profile>` (default: `aut
 
 | Format ID | Platform & Architecture | Container | Target Binaries | Notes |
 | --- | --- | --- | --- | --- |
-| `pclntab-pe-x86_64` | Windows `x86_64` | PE32+ | `agy.exe`, `language_server.exe` | Verified on `agy.exe` `1.5.3` and `language_server.exe` `CL1017595969` |
+| `pclntab-pe-x86_64` | Windows `x86_64` | PE32+ | `agy.exe`, `language_server.exe` | Verified on `agy.exe` `1.5.3` / `1.5.21` and `language_server.exe` (`CL1017595969`, 2026-12-01) |
 | `pclntab-elf-x86_64` | Linux `x86_64` | ELF64 | `agy`, `language_server*` | Go 1.20+ `pclntab` |
 | `pclntab-elf-arm64` | Linux `aarch64` | ELF64 | `agy`, `language_server*` | Go 1.20+ `pclntab` |
 | `pclntab-macho-arm64` | macOS Apple Silicon (`arm64`) | Thin `ARM64` Mach-O | `agy`, `language_server*` | Automatic ad-hoc `/usr/bin/codesign` verification before atomic replacement |
@@ -221,7 +221,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --locked
 ```
 
-Standard unit and integration tests run entirely against synthetic PE32+, ELF64, Mach-O, and profile fixtures. Optional local-binary checks are `#[ignore]`d by default, read-only, and must point to copies of legally obtained binaries; no Google binary fixtures belong in the repository. See [CONTRIBUTING.md](CONTRIBUTING.md) for architectural invariants.
+Standard unit and integration tests run entirely against synthetic PE32+, ELF64, Mach-O, and profile fixtures. Optional local-binary checks are `#[ignore]`d by default, read-only, and must point to copies of legally obtained binaries; no Google binary fixtures belong in the repository. See [CONTRIBUTING.md](CONTRIBUTING.md) for architectural invariants and [docs/binary-invariants.md](docs/binary-invariants.md) for verified `pclntab` symbol and offset snapshots.
 
 To run read-only `pclntab` verification against local `agy` and `language_server` binaries:
 
