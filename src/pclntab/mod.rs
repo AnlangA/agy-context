@@ -1348,4 +1348,41 @@ mod tests {
         assert_eq!(nop_analysis.status, BinaryStatus::UnknownOrPartial);
         assert!(patch(&macho, DEFAULT_CONTEXT_LIMIT).is_err());
     }
+
+    #[test]
+    fn checkpoint_needed_supports_moved_package_and_rejects_ambiguity() {
+        use super::symbols::SYM_CHECKPOINT_NEEDED_NEW;
+
+        let mut moved_funcs = build_synthetic_x86_funcs_v1_5_3();
+        let cn = moved_funcs
+            .iter_mut()
+            .find(|f| f.name == SYM_CHECKPOINT_NEEDED)
+            .expect("synthetic fixture includes checkpointNeeded");
+        cn.name = SYM_CHECKPOINT_NEEDED_NEW.to_owned();
+        let moved_bin = build_synthetic_elf64(Arch::X86_64, &moved_funcs, false, true);
+
+        let before = analyze(&moved_bin, None).unwrap();
+        assert_eq!(before.status, BinaryStatus::Unpatched);
+        let patched = patch(&moved_bin, DEFAULT_CONTEXT_LIMIT).unwrap();
+        let after = analyze(&patched.bytes, Some(DEFAULT_CONTEXT_LIMIT)).unwrap();
+        assert_eq!(after.status, BinaryStatus::AlreadyPatched);
+
+        let mut dup_funcs = build_synthetic_x86_funcs_v1_5_3();
+        let cn_code = dup_funcs
+            .iter()
+            .find(|f| f.name == SYM_CHECKPOINT_NEEDED)
+            .expect("synthetic fixture includes checkpointNeeded")
+            .code
+            .clone();
+        dup_funcs.push(SyntheticFunc {
+            name: SYM_CHECKPOINT_NEEDED_NEW.to_owned(),
+            code: cn_code,
+        });
+        let dup_bin = build_synthetic_elf64(Arch::X86_64, &dup_funcs, false, true);
+        let err = analyze(&dup_bin, None).unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous"),
+            "unexpected error: {err:#}"
+        );
+    }
 }

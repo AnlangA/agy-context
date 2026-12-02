@@ -25,6 +25,9 @@ pub(crate) const SYM_APPLY_OVERRIDE: &str =
     "google3/third_party/jetski/cortex/config/config.applyFeatureProviderCheckpointOverrideConfig";
 pub(crate) const SYM_CHECKPOINT_NEEDED: &str =
     "google3/third_party/oneharness/internal/core/hooks/hooks.checkpointNeeded";
+pub(crate) const SYM_CHECKPOINT_NEEDED_NEW: &str =
+    "google3/third_party/oneharness/internal/hooks/hooks.checkpointNeeded";
+const CHECKPOINT_NEEDED_SYMBOLS: &[&str] = &[SYM_CHECKPOINT_NEEDED_NEW, SYM_CHECKPOINT_NEEDED];
 pub(crate) const SYM_READ_GLOBAL_RULES: &str =
     "google3/third_party/jetski/cortex/customizations/customizations.(*Manager).readGlobalRules";
 pub(crate) const SYM_PARSE_RULE_FILE: &str =
@@ -39,6 +42,7 @@ const TARGET_FUNCS: &[&str] = &[
     SYM_GET_MAX_TOKEN_LIMIT,
     SYM_APPLY_OVERRIDE,
     SYM_CHECKPOINT_NEEDED,
+    SYM_CHECKPOINT_NEEDED_NEW,
     SYM_READ_GLOBAL_RULES,
     SYM_PARSE_RULE_FILE,
     SYM_CONVERT_SKILL_PATH,
@@ -266,11 +270,38 @@ fn try_resolve_from_pcln(image: &BinaryImage<'_>, pcln: &PclnLayout) -> Result<R
         })
     };
 
+    let resolve_unique_any = |label: &str, syms: &[&str]| -> Result<FuncSpan> {
+        let mut found = Vec::new();
+        for &sym in syms {
+            if let Some((pc_start, pc_end)) = resolve_symbol_pcs(image.data, pcln, sym) {
+                let va_start = go_text_va
+                    .checked_add(u64::from(pc_start))
+                    .context("Go function start VA overflow")?;
+                let va_end = go_text_va
+                    .checked_add(u64::from(pc_end))
+                    .context("Go function end VA overflow")?;
+                found.push(FuncSpan {
+                    name: sym.to_owned(),
+                    va_start,
+                    va_end,
+                });
+            }
+        }
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => bail!(
+                "missing required Go symbol {label} (tried {})",
+                syms.join(", ")
+            ),
+            n => bail!("ambiguous Go symbol for {label}: matched {n} candidates"),
+        }
+    };
+
     let get_planner_config = resolve_required(SYM_GET_PLANNER_CONFIG)?;
     let get_plan_model = resolve_required(SYM_GET_PLAN_MODEL)?;
     let get_max_token_limit = resolve_required(SYM_GET_MAX_TOKEN_LIMIT)?;
     let apply_override = resolve_required(SYM_APPLY_OVERRIDE)?;
-    let checkpoint_needed = resolve_required(SYM_CHECKPOINT_NEEDED)?;
+    let checkpoint_needed = resolve_unique_any("checkpointNeeded", CHECKPOINT_NEEDED_SYMBOLS)?;
     let read_global_rules = resolve_required(SYM_READ_GLOBAL_RULES)?;
     let parse_rule_file = resolve_required(SYM_PARSE_RULE_FILE)?;
     let convert_skill_path = resolve_required(SYM_CONVERT_SKILL_PATH)?;
