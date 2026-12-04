@@ -66,14 +66,10 @@ pub(crate) fn build_x86_64_plan(
             "Raise workspace rule file byte limit from 24,000 to 1,048,576",
             &symbols.parse_rule_file,
         ),
-        (
-            "convertSkillPath",
-            "Raise skill file byte limit from 24,000 to 1,048,576",
-            &symbols.convert_skill_path,
-        ),
     ] {
         sites.push(build_x86_rule_limit_site(image, func, site_name, purpose)?);
     }
+    sites.push(build_x86_skill_limit_site(image, symbols)?);
 
     build_x86_compute_truncated_sites(image, &symbols.compute_truncated, &mut sites)?;
 
@@ -345,21 +341,19 @@ fn build_x86_override_sites(
     Ok(checkpoint_off)
 }
 
-fn build_x86_rule_limit_site(
-    image: &BinaryImage<'_>,
+fn find_x86_rule_limit_hits(code: &[u8]) -> Vec<usize> {
+    let mut hits = find_all_subslices(code, &X86_RULE_LIMIT_BEFORE);
+    hits.extend(find_all_subslices(code, &X86_RULE_LIMIT_AFTER));
+    hits
+}
+
+fn make_x86_rule_limit_site(
     func: &FuncSpan,
+    foff: usize,
+    rel: usize,
     name: &str,
     purpose: &str,
 ) -> Result<SitePatch> {
-    let (foff, code) = func_slice(image, func)?;
-    let mut hits = find_all_subslices(code, &X86_RULE_LIMIT_BEFORE);
-    hits.extend(find_all_subslices(code, &X86_RULE_LIMIT_AFTER));
-    ensure!(
-        hits.len() == 1,
-        "expected unique 24KB/1MB byte limit immediate in {name}, found {}",
-        hits.len()
-    );
-    let rel = hits[0];
     Ok(SitePatch {
         name: name.to_owned(),
         purpose: purpose.to_owned(),
@@ -374,6 +368,63 @@ fn build_x86_rule_limit_site(
         after: X86_RULE_LIMIT_AFTER.to_vec(),
         fixed_before: true,
     })
+}
+
+fn build_x86_rule_limit_site(
+    image: &BinaryImage<'_>,
+    func: &FuncSpan,
+    name: &str,
+    purpose: &str,
+) -> Result<SitePatch> {
+    let (foff, code) = func_slice(image, func)?;
+    let hits = find_x86_rule_limit_hits(code);
+    ensure!(
+        hits.len() == 1,
+        "expected unique 24KB/1MB byte limit immediate in {name}, found {}",
+        hits.len()
+    );
+    make_x86_rule_limit_site(func, foff, hits[0], name, purpose)
+}
+
+fn build_x86_skill_limit_site(
+    image: &BinaryImage<'_>,
+    symbols: &ResolvedSymbols,
+) -> Result<SitePatch> {
+    const PURPOSE: &str = "Raise skill file byte limit from 24,000 to 1,048,576";
+    let mut matches = Vec::new();
+    for (site_name, maybe_func) in [
+        ("convertSkillPath", symbols.convert_skill_path.as_ref()),
+        (
+            "workflowSpecFromParsed",
+            symbols.workflow_spec_from_parsed.as_ref(),
+        ),
+    ] {
+        let Some(func) = maybe_func else {
+            continue;
+        };
+        let (foff, code) = func_slice(image, func)?;
+        let hits = find_x86_rule_limit_hits(code);
+        ensure!(
+            hits.len() <= 1,
+            "expected at most 1 24KB/1MB byte limit immediate in {site_name}, found {}",
+            hits.len()
+        );
+        if let Some(&rel) = hits.first() {
+            matches.push((site_name, func, foff, rel));
+        }
+    }
+    match matches.len() {
+        1 => {
+            let (site_name, func, foff, rel) = matches[0];
+            make_x86_rule_limit_site(func, foff, rel, site_name, PURPOSE)
+        }
+        0 => bail!(
+            "expected unique 24KB/1MB byte limit immediate in convertSkillPath or workflowSpecFromParsed, found 0"
+        ),
+        n => bail!(
+            "ambiguous 24KB/1MB byte limit immediate across skill truncation functions: matched {n} sites"
+        ),
+    }
 }
 
 fn build_x86_compute_truncated_sites(
@@ -619,16 +670,12 @@ pub(crate) fn build_arm64_plan(
             "Raise workspace rule file byte limit from 24,000 to 1,048,576",
             &symbols.parse_rule_file,
         ),
-        (
-            "convertSkillPath",
-            "Raise skill file byte limit from 24,000 to 1,048,576",
-            &symbols.convert_skill_path,
-        ),
     ] {
         sites.push(build_arm64_rule_limit_site(
             image, func, site_name, purpose,
         )?);
     }
+    sites.push(build_arm64_skill_limit_site(image, symbols)?);
 
     build_arm64_compute_truncated_sites(image, &symbols.compute_truncated, &mut sites)?;
 
@@ -861,17 +908,7 @@ fn build_arm64_override_sites(
     Ok(())
 }
 
-fn build_arm64_rule_limit_site(
-    image: &BinaryImage<'_>,
-    func: &FuncSpan,
-    name: &str,
-    purpose: &str,
-) -> Result<SitePatch> {
-    let (foff, code) = func_slice(image, func)?;
-    ensure!(
-        code.len() >= 4 && code.len() % 4 == 0,
-        "unaligned ARM64 function {name}"
-    );
+fn find_arm64_rule_limit_hits(code: &[u8]) -> Vec<usize> {
     let mut hits = Vec::new();
     for (word_idx, chunk) in code.chunks_exact(4).enumerate() {
         let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -879,12 +916,16 @@ fn build_arm64_rule_limit_site(
             hits.push(word_idx * 4);
         }
     }
-    ensure!(
-        hits.len() == 1,
-        "expected unique ARM64 24KB/1MB byte limit immediate in {name}, found {}",
-        hits.len()
-    );
-    let rel = hits[0];
+    hits
+}
+
+fn make_arm64_rule_limit_site(
+    func: &FuncSpan,
+    foff: usize,
+    rel: usize,
+    name: &str,
+    purpose: &str,
+) -> Result<SitePatch> {
     Ok(SitePatch {
         name: name.to_owned(),
         purpose: purpose.to_owned(),
@@ -899,6 +940,71 @@ fn build_arm64_rule_limit_site(
         after: ARM64_RULE_LIMIT_AFTER.to_le_bytes().to_vec(),
         fixed_before: true,
     })
+}
+
+fn build_arm64_rule_limit_site(
+    image: &BinaryImage<'_>,
+    func: &FuncSpan,
+    name: &str,
+    purpose: &str,
+) -> Result<SitePatch> {
+    let (foff, code) = func_slice(image, func)?;
+    ensure!(
+        code.len() >= 4 && code.len() % 4 == 0,
+        "unaligned ARM64 function {name}"
+    );
+    let hits = find_arm64_rule_limit_hits(code);
+    ensure!(
+        hits.len() == 1,
+        "expected unique ARM64 24KB/1MB byte limit immediate in {name}, found {}",
+        hits.len()
+    );
+    make_arm64_rule_limit_site(func, foff, hits[0], name, purpose)
+}
+
+fn build_arm64_skill_limit_site(
+    image: &BinaryImage<'_>,
+    symbols: &ResolvedSymbols,
+) -> Result<SitePatch> {
+    const PURPOSE: &str = "Raise skill file byte limit from 24,000 to 1,048,576";
+    let mut matches = Vec::new();
+    for (site_name, maybe_func) in [
+        ("convertSkillPath", symbols.convert_skill_path.as_ref()),
+        (
+            "workflowSpecFromParsed",
+            symbols.workflow_spec_from_parsed.as_ref(),
+        ),
+    ] {
+        let Some(func) = maybe_func else {
+            continue;
+        };
+        let (foff, code) = func_slice(image, func)?;
+        ensure!(
+            code.len() >= 4 && code.len() % 4 == 0,
+            "unaligned ARM64 function {site_name}"
+        );
+        let hits = find_arm64_rule_limit_hits(code);
+        ensure!(
+            hits.len() <= 1,
+            "expected at most 1 ARM64 24KB/1MB byte limit immediate in {site_name}, found {}",
+            hits.len()
+        );
+        if let Some(&rel) = hits.first() {
+            matches.push((site_name, func, foff, rel));
+        }
+    }
+    match matches.len() {
+        1 => {
+            let (site_name, func, foff, rel) = matches[0];
+            make_arm64_rule_limit_site(func, foff, rel, site_name, PURPOSE)
+        }
+        0 => bail!(
+            "expected unique ARM64 24KB/1MB byte limit immediate in convertSkillPath or workflowSpecFromParsed, found 0"
+        ),
+        n => bail!(
+            "ambiguous ARM64 24KB/1MB byte limit immediate across skill truncation functions: matched {n} sites"
+        ),
+    }
 }
 
 fn build_arm64_compute_truncated_sites(

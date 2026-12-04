@@ -229,6 +229,10 @@ pub fn is_pclntab_profile(profile_id: &str) -> bool {
     )
 }
 
+pub fn is_supported_container(data: &[u8]) -> bool {
+    BinaryImage::parse(data).is_ok()
+}
+
 pub fn supported_profiles() -> &'static [(&'static str, &'static str, &'static str)] {
     SUPPORTED_PROFILES
 }
@@ -1384,5 +1388,105 @@ mod tests {
             err.to_string().contains("ambiguous"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn skill_limit_supports_workflow_spec_from_parsed_and_rejects_ambiguity() {
+        use super::symbols::SYM_WORKFLOW_SPEC_FROM_PARSED;
+
+        // 1. x86_64: convertSkillPath exists without 24KB immediate, workflowSpecFromParsed holds it
+        let mut delegated_funcs = build_synthetic_x86_funcs_v1_5_3();
+        let cs = delegated_funcs
+            .iter_mut()
+            .find(|f| f.name == SYM_CONVERT_SKILL_PATH)
+            .expect("synthetic fixture includes convertSkillPath");
+        let skill_code = cs.code.clone();
+        let mut wrapper_code = vec![0xccu8; 0x30];
+        wrapper_code[..8].copy_from_slice(&[0x49, 0x3b, 0x66, 0x10, 0x76, 0x10, 0x31, 0xc0]);
+        wrapper_code[8] = 0xc3;
+        cs.code = wrapper_code;
+        delegated_funcs.insert(
+            9,
+            SyntheticFunc {
+                name: SYM_WORKFLOW_SPEC_FROM_PARSED.to_owned(),
+                code: skill_code.clone(),
+            },
+        );
+
+        let delegated_bin = build_synthetic_elf64(Arch::X86_64, &delegated_funcs, false, true);
+        let before = analyze(&delegated_bin, None).unwrap();
+        assert_eq!(before.status, BinaryStatus::Unpatched);
+        assert!(
+            before
+                .sites
+                .iter()
+                .any(|s| s.name == "workflowSpecFromParsed")
+        );
+        assert!(!before.sites.iter().any(|s| s.name == "convertSkillPath"));
+        let patched = patch(&delegated_bin, DEFAULT_CONTEXT_LIMIT).unwrap();
+        assert_only_sites_changed(&delegated_bin, &patched.bytes, &before.sites);
+        let after = analyze(&patched.bytes, None).unwrap();
+        assert_eq!(after.status, BinaryStatus::AlreadyPatched);
+        assert_eq!(after.context_limit, DEFAULT_CONTEXT_LIMIT);
+
+        // 2. x86_64: both convertSkillPath and workflowSpecFromParsed contain 24KB immediate -> reject
+        let mut dup_funcs = build_synthetic_x86_funcs_v1_5_3();
+        dup_funcs.insert(
+            9,
+            SyntheticFunc {
+                name: SYM_WORKFLOW_SPEC_FROM_PARSED.to_owned(),
+                code: skill_code,
+            },
+        );
+        let dup_bin = build_synthetic_elf64(Arch::X86_64, &dup_funcs, false, true);
+        let err = analyze(&dup_bin, None).unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. x86_64: neither contains 24KB immediate -> reject
+        let mut missing_funcs = build_synthetic_x86_funcs_v1_5_3();
+        let cs_empty = missing_funcs
+            .iter_mut()
+            .find(|f| f.name == SYM_CONVERT_SKILL_PATH)
+            .unwrap();
+        cs_empty.code = vec![0xc3; 0x30];
+        let missing_bin = build_synthetic_elf64(Arch::X86_64, &missing_funcs, false, true);
+        let err_missing = analyze(&missing_bin, None).unwrap_err();
+        assert!(
+            err_missing.to_string().contains("found 0"),
+            "unexpected error: {err_missing:#}"
+        );
+
+        // 4. arm64: convertSkillPath delegates to workflowSpecFromParsed
+        let mut arm_funcs = build_synthetic_arm64_funcs(true);
+        let arm_cs = arm_funcs
+            .iter_mut()
+            .find(|f| f.name == SYM_CONVERT_SKILL_PATH)
+            .expect("arm64 fixture includes convertSkillPath");
+        let arm_skill_code = arm_cs.code.clone();
+        arm_cs.code = encode_arm64_words(&[0xd65f_03c0; 8]);
+        arm_funcs.insert(
+            9,
+            SyntheticFunc {
+                name: SYM_WORKFLOW_SPEC_FROM_PARSED.to_owned(),
+                code: arm_skill_code,
+            },
+        );
+        let arm_bin = build_synthetic_macho_arm64(&arm_funcs);
+        let arm_before = analyze(&arm_bin, None).unwrap();
+        assert_eq!(arm_before.status, BinaryStatus::Unpatched);
+        assert!(
+            arm_before
+                .sites
+                .iter()
+                .any(|s| s.name == "workflowSpecFromParsed")
+        );
+        let arm_patched = patch(&arm_bin, HIGH_CONTEXT_LIMIT).unwrap();
+        assert_only_sites_changed(&arm_bin, &arm_patched.bytes, &arm_before.sites);
+        let arm_after = analyze(&arm_patched.bytes, None).unwrap();
+        assert_eq!(arm_after.status, BinaryStatus::AlreadyPatched);
+        assert_eq!(arm_after.context_limit, HIGH_CONTEXT_LIMIT);
     }
 }

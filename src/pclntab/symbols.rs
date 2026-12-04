@@ -34,6 +34,8 @@ pub(crate) const SYM_PARSE_RULE_FILE: &str =
     "google3/third_party/jetski/cortex/customizations/customizations.(*Manager).parseRuleFile";
 pub(crate) const SYM_CONVERT_SKILL_PATH: &str =
     "google3/third_party/jetski/cortex/customizations/customizations.convertSkillPath";
+pub(crate) const SYM_WORKFLOW_SPEC_FROM_PARSED: &str =
+    "google3/third_party/jetski/cortex/customizations/customizations.workflowSpecFromParsed";
 pub(crate) const SYM_COMPUTE_TRUNCATED: &str = "google3/third_party/jetski/cortex/customizations/customizations.(*Manager).computeTruncatedCustomizations";
 
 const TARGET_FUNCS: &[&str] = &[
@@ -46,6 +48,7 @@ const TARGET_FUNCS: &[&str] = &[
     SYM_READ_GLOBAL_RULES,
     SYM_PARSE_RULE_FILE,
     SYM_CONVERT_SKILL_PATH,
+    SYM_WORKFLOW_SPEC_FROM_PARSED,
     SYM_COMPUTE_TRUNCATED,
 ];
 
@@ -98,7 +101,8 @@ pub(crate) struct ResolvedSymbols {
     pub checkpoint_needed: FuncSpan,
     pub read_global_rules: FuncSpan,
     pub parse_rule_file: FuncSpan,
-    pub convert_skill_path: FuncSpan,
+    pub convert_skill_path: Option<FuncSpan>,
+    pub workflow_spec_from_parsed: Option<FuncSpan>,
     pub compute_truncated: FuncSpan,
     pub host: FuncSpan,
     pub host_entry_recognised: bool,
@@ -297,6 +301,23 @@ fn try_resolve_from_pcln(image: &BinaryImage<'_>, pcln: &PclnLayout) -> Result<R
         }
     };
 
+    let resolve_optional = |sym: &str| -> Result<Option<FuncSpan>> {
+        let Some((pc_start, pc_end)) = resolve_symbol_pcs(image.data, pcln, sym) else {
+            return Ok(None);
+        };
+        let va_start = go_text_va
+            .checked_add(u64::from(pc_start))
+            .context("Go function start VA overflow")?;
+        let va_end = go_text_va
+            .checked_add(u64::from(pc_end))
+            .context("Go function end VA overflow")?;
+        Ok(Some(FuncSpan {
+            name: sym.to_owned(),
+            va_start,
+            va_end,
+        }))
+    };
+
     let get_planner_config = resolve_required(SYM_GET_PLANNER_CONFIG)?;
     let get_plan_model = resolve_required(SYM_GET_PLAN_MODEL)?;
     let get_max_token_limit = resolve_required(SYM_GET_MAX_TOKEN_LIMIT)?;
@@ -304,7 +325,12 @@ fn try_resolve_from_pcln(image: &BinaryImage<'_>, pcln: &PclnLayout) -> Result<R
     let checkpoint_needed = resolve_unique_any("checkpointNeeded", CHECKPOINT_NEEDED_SYMBOLS)?;
     let read_global_rules = resolve_required(SYM_READ_GLOBAL_RULES)?;
     let parse_rule_file = resolve_required(SYM_PARSE_RULE_FILE)?;
-    let convert_skill_path = resolve_required(SYM_CONVERT_SKILL_PATH)?;
+    let convert_skill_path = resolve_optional(SYM_CONVERT_SKILL_PATH)?;
+    let workflow_spec_from_parsed = resolve_optional(SYM_WORKFLOW_SPEC_FROM_PARSED)?;
+    ensure!(
+        convert_skill_path.is_some() || workflow_spec_from_parsed.is_some(),
+        "missing required Go symbol skillLimit (tried {SYM_CONVERT_SKILL_PATH}, {SYM_WORKFLOW_SPEC_FROM_PARSED})"
+    );
     let compute_truncated = resolve_required(SYM_COMPUTE_TRUNCATED)?;
 
     let candidates = collect_host_candidates(image.data, pcln, go_text_va)?;
@@ -321,6 +347,7 @@ fn try_resolve_from_pcln(image: &BinaryImage<'_>, pcln: &PclnLayout) -> Result<R
         read_global_rules,
         parse_rule_file,
         convert_skill_path,
+        workflow_spec_from_parsed,
         compute_truncated,
         host,
         host_entry_recognised,

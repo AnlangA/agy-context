@@ -547,14 +547,19 @@ pub fn inspect(product: Product, path: &Path) -> Result<Installation> {
                     .to_owned(),
         }
     } else {
-        let detail = if matches!(
-            &pcln,
-            Ok(a) if a.status == pclntab::BinaryStatus::UnknownOrPartial
-        ) {
-            "Go pclntab symbols found, but instruction layout is modified or partially patched; no write is allowed.".to_owned()
-        } else {
-            "Unknown binary hash or incompatible Go layout. Run profiles for supported targets."
-                .to_owned()
+        let detail = match &pcln {
+            Ok(a) if a.status == pclntab::BinaryStatus::UnknownOrPartial => {
+                "Go pclntab symbols found, but instruction layout is modified or partially patched; no write is allowed.".to_owned()
+            }
+            Err(err) if pclntab::is_supported_container(&current) => {
+                format!(
+                    "Unknown binary hash or incompatible Go layout ({err}). Run profiles for supported targets."
+                )
+            }
+            _ => {
+                "Unknown binary hash or incompatible Go layout. Run profiles for supported targets."
+                    .to_owned()
+            }
         };
         Classification {
             state: "unsupported",
